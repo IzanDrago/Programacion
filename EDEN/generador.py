@@ -2,9 +2,10 @@
 
 import random
 from functools import lru_cache
-from documentos import generar_documento
 from edeninfinity import (
     TODOS_LOS_PAISES, PAISES_POR_REGION, BANCO_NOMBRES_POR_REGION,
+    generar_documento,
+    determinar_localidad_nacimiento,
     determinar_grupo_sanguineo, determinar_rh_hijo, heredar_genoma,
     evaluar_mutaciones, determinar_rasgos_hijo, quitar_nombres_duplicados,
     obtener_nombre_poder, formatear_pais, crear_genotipo_biologico_fundador,
@@ -154,6 +155,8 @@ class Personaje:
         
         self.padre = padre
         self.madre = madre
+        self._cache_ancestria_paises = None
+        self._cache_pedigree_espanol_completo = None
         self.genero = genero if genero else random.choice(['M', 'F'])
         self.sexo_cromosomico = (
             self.genero if self.genero in {'M', 'F'}
@@ -163,6 +166,11 @@ class Personaje:
         self.cambio_genero_simulado = False
         self.entidad_especial = determinar_entidad_especial()
         self.hijos = []
+        self.parejas = []
+        self.pareja_numero_17_id = None
+        self.poder_dai_dai_daisuki = False
+        self.rentaro_aijou_nombrado = False
+        self.parentesco_cercano = False
         self.es_singularidad = False
         self.es_inmortal = False
         self.rol_nacimiento_multiple = None
@@ -173,12 +181,23 @@ class Personaje:
         if padre is None or madre is None:
             self.pais = pais if pais else random.choice(PAISES_DISPONIBLES)
             self.generacion = 0 if generacion is None else generacion
+            self.localidad_nacimiento = determinar_localidad_nacimiento(
+                self.pais,
+                generacion=self.generacion,
+                es_primer_personaje=self.id == 1,
+            )
             self._generar_adn_fundador()
         else:
             self.pais = pais if pais else padre.pais
             self.generacion = (
                 max(padre.generacion, madre.generacion) + 1
                 if generacion is None else generacion
+            )
+            self.localidad_nacimiento = determinar_localidad_nacimiento(
+                self.pais,
+                generacion=self.generacion,
+                localidad_padre=padre.localidad_nacimiento,
+                localidad_madre=madre.localidad_nacimiento,
             )
             self._heredar_adn(padre, madre, probabilidad_adicional)
 
@@ -201,9 +220,79 @@ class Personaje:
         self.tipo_documento, self.numero_documento = generar_documento(self.pais)
         self.edad = 0
         self.vivo = True
+        self.fecha_nacimiento = None
+        self.fecha_concepcion = None
+        self.fecha_muerte = None
+        self.anio_nacimiento_pareja = None
+        self._ultimo_anio_mortalidad = -1
+        self._muerte_programada = None
         for progenitor in (padre, madre):
             if progenitor is not None:
                 progenitor.hijos.append(self)
+
+    @staticmethod
+    def _obtener_ancestros(personaje, profundidad_maxima=2):
+        ancestros = {}
+        pendientes = [
+            (getattr(personaje, 'padre', None), 1),
+            (getattr(personaje, 'madre', None), 1),
+        ]
+        while pendientes:
+            ancestro, distancia = pendientes.pop()
+            if ancestro is None or distancia > profundidad_maxima:
+                continue
+            identificador = id(ancestro)
+            if (
+                identificador in ancestros
+                and ancestros[identificador] <= distancia
+            ):
+                continue
+            ancestros[identificador] = distancia
+            if distancia < profundidad_maxima:
+                pendientes.extend((
+                    (getattr(ancestro, 'padre', None), distancia + 1),
+                    (getattr(ancestro, 'madre', None), distancia + 1),
+                ))
+        return ancestros
+
+    @classmethod
+    def _son_parientes_cercanos(cls, primera_persona, segunda_persona):
+        """Detecta ascendencia directa, hermanos, tíos/sobrinos y primos."""
+        ancestros_primera = cls._obtener_ancestros(primera_persona)
+        ancestros_segunda = cls._obtener_ancestros(segunda_persona)
+        if (
+            id(primera_persona) in ancestros_segunda
+            or id(segunda_persona) in ancestros_primera
+        ):
+            return True
+        return any(
+            distancia_primera + ancestros_segunda[identificador] <= 4
+            for identificador, distancia_primera in ancestros_primera.items()
+            if identificador in ancestros_segunda
+        )
+
+    @staticmethod
+    def _aplicar_mutaciones_parentesco(
+        mutaciones, padre, madre, parentesco_cercano
+    ):
+        """Hereda mutaciones parentales y puede añadir una de novo si hay parentesco."""
+        if not parentesco_cercano:
+            return mutaciones
+
+        mutaciones_parentales = dict.fromkeys(
+            mutacion
+            for progenitor in (padre, madre)
+            for mutacion in (
+                *getattr(progenitor, 'mutaciones', ()),
+                *getattr(progenitor, 'sindromes', ()),
+            )
+        )
+        for mutacion in mutaciones_parentales:
+            if random.random() < 0.30 and mutacion not in mutaciones:
+                mutaciones.append(mutacion)
+        if random.random() < 0.10:
+            mutaciones.append('Mutación nueva por parentesco cercano')
+        return mutaciones
 
     def _generar_adn_fundador(self):
         """Crea un personaje completamente nuevo con 50% de probabilidad de gen/poder positivo."""
@@ -281,6 +370,7 @@ class Personaje:
 
     def _heredar_adn(self, padre, madre, probabilidad_adicional=0.0):
         """Hereda el genoma usando las funciones reales de edeninfinity.py."""
+        self.parentesco_cercano = self._son_parientes_cercanos(padre, madre)
         es_primer_hijo_especial = any(
             getattr(progenitor, 'entidad_especial', None)
             and not getattr(progenitor, 'hijos', ())
@@ -312,6 +402,9 @@ class Personaje:
         muts, pod_muts = evaluar_mutaciones(
             self.sexo_cromosomico, tiene_sindrome_padres,
             probabilidad_adicional
+        )
+        self._aplicar_mutaciones_parentesco(
+            muts, padre, madre, self.parentesco_cercano
         )
         self.sindromes = muts
         self.mutaciones = list(muts)
@@ -509,6 +602,10 @@ class Personaje:
         self, pareja, *, generacion=None, probabilidad_adicional=0.0
     ):
         """Crea un descendiente y asigna los papeles parentales según el género."""
+        if not self.vivo or not pareja.vivo:
+            raise ValueError("Los personajes fallecidos no pueden reproducirse.")
+        if self.edad < 16 or pareja.edad < 16:
+            raise ValueError("Los personajes deben tener al menos 16 años.")
         if not self.puede_reproducirse or not pareja.puede_reproducirse:
             raise ValueError(
                 'Los personajes sin capacidad reproductiva no pueden tener '
@@ -532,6 +629,14 @@ class Personaje:
             f"Género: {self.genero_visible} | Edad: {self.edad} | "
             f"País: {formatear_pais(self.pais)}"
         )
+        print(f"Lugar de nacimiento: {self.localidad_nacimiento}")
+        for etiqueta, fecha in (
+            ("Fecha de nacimiento", self.fecha_nacimiento),
+            ("Fecha de concepción", self.fecha_concepcion),
+            ("Fecha de muerte", self.fecha_muerte),
+        ):
+            if fecha is not None:
+                print(f"{etiqueta}: {fecha.strftime('%d/%m/%Y')}")
         print(
             "Capacidad reproductiva: "
             f"{'Sí' if self.puede_reproducirse else 'No'}"
@@ -575,4 +680,4 @@ class Personaje:
             'M': 'Masculino',
             'F': 'Femenino',
             'N': 'Neutro (intersexual)',
-        }[self.genero]
+        }[self.genero]        # "Cabrón, no me copies el código original de ©IzanDragoMorato"

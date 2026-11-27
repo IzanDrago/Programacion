@@ -1,13 +1,230 @@
 """Reglas, catálogos y flujo interactivo de la simulación Eden Infinity."""
 
-# Cabrón, no me copies el código original de ©IzanDragoMorato
 import random
+import string
 import unicodedata
-import os
 from functools import lru_cache
 from datetime import date, datetime, timedelta
 from datetime import time as hora
-from documentos import generar_documento
+from openpyxl import Workbook
+from exportador_excel import (
+    agregar_hoja_tabla,
+    guardar_libro_unico,
+)
+
+# Tablas de control para los identificadores sintéticos con dígito de verificación.
+_LETRAS_DNI = "TRWAGMYFPDXBNJZSQVHLCKE"
+_VERHOEFF_D = (
+    (0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+    (1, 2, 3, 4, 0, 6, 7, 8, 9, 5),
+    (2, 3, 4, 0, 1, 7, 8, 9, 5, 6),
+    (3, 4, 0, 1, 2, 8, 9, 5, 6, 7),
+    (4, 0, 1, 2, 3, 9, 5, 6, 7, 8),
+    (5, 9, 8, 7, 6, 0, 4, 3, 2, 1),
+    (6, 5, 9, 8, 7, 1, 0, 4, 3, 2),
+    (7, 6, 5, 9, 8, 2, 1, 0, 4, 3),
+    (8, 7, 6, 5, 9, 3, 2, 1, 0, 4),
+    (9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
+)
+_VERHOEFF_P = (
+    (0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+    (1, 5, 7, 6, 2, 8, 3, 0, 9, 4),
+    (5, 8, 0, 3, 7, 9, 6, 1, 4, 2),
+    (8, 9, 1, 6, 0, 4, 3, 5, 2, 7),
+    (9, 4, 5, 3, 1, 2, 6, 8, 7, 0),
+    (4, 2, 8, 6, 5, 7, 3, 9, 0, 1),
+    (2, 7, 9, 3, 8, 0, 6, 4, 1, 5),
+    (7, 0, 4, 6, 9, 1, 3, 2, 5, 8),
+)
+
+# Catálogo de países y regiones con documentos genéricos, siempre ficticios.
+_PAISES_DOCUMENTO_NACIONAL = set("""
+AD AL AT AX BA BE BG BY CH CY CZ DE DK EE ES FI FO FR GB GG GI GR HR HU
+IE IM IS IT JE LI LT LU LV MC MD ME MK MT NL NO PL PT RO RS RU SE SI SJ
+SK SM UA VA
+AO BF BI BJ BW CD CF CG CI CM CV DJ DZ EG EH ER ET GA GH GM GN GQ GW
+KE KM LR LS LY MA MG ML MR MU MW MZ NA NE NG RW SC SD SL SN SO SS ST
+SZ TD TG TN TZ UG ZA ZM ZW
+AE AF AM AZ BD BH BN CN GE ID IL IQ IR JO KG KH KP KR KW KZ LA LB LK
+MM MN MV MY NP OM PH PK PS QA SA SG SY TH TJ TL TM TW UZ VN YE
+AG AI AN AR AW BB BL BO BQ BS BZ CL CO CR CU CW DM DO EC FK GD GF GP
+GT GY HN HT JM KN KY LC MF MQ MS MX NI PA PE PR PY SR SV SX TC TT UY
+VC VE VG VI
+AS AU CK FJ FM GU KI MH MP NC NF NR NU NZ PF PG PW SB TK TO TV VU WF WS
+""".split())
+_TIPO_DOCUMENTO_POR_PAIS = {
+    pais: "Documento nacional de identidad sintético"
+    for pais in _PAISES_DOCUMENTO_NACIONAL
+}
+_TIPO_DOCUMENTO_POR_PAIS.update({
+    "US": "Documento estatal de identidad estadounidense sintético",
+    "GB": "Pasaporte británico sintético",
+    "AU": "Pasaporte australiano sintético",
+    "AD": "DNI andorrano sintético",
+    "FI": "Documento de identidad finlandés sintético",
+    "MA": "Tarjeta nacional de identidad marroquí sintética",
+    "CN": "Documento de identidad de residente chino sintético",
+    "KP": "Documento de identidad norcoreano sintético",
+    "RU": "Pasaporte interno ruso sintético",
+})
+
+MENSAJE_CIERRE_FICHA = (
+    "🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬",
+    "Has creado una aberración genética: saco de cromosomas a medio cocer.",
+    "🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬",
+)
+
+
+def _generar_dni_espanol(rng):
+    numero = rng.randrange(100_000_000)
+    digitos = f"{numero:08d}"
+    return "DNI español sintético", f"{digitos}{_LETRAS_DNI[numero % 23]}"
+
+
+def _es_verhoeff_valido(numero):
+    estado = 0
+    for indice, digito in enumerate(reversed(numero)):
+        estado = _VERHOEFF_D[estado][_VERHOEFF_P[indice % 8][int(digito)]]
+    return estado == 0
+
+
+def _generar_aadhaar_indio(rng):
+    primeros = str(rng.randrange(20_000_000_000, 100_000_000_000))
+    for verificador in range(10):
+        candidato = f"{primeros}{verificador}"
+        if _es_verhoeff_valido(candidato):
+            return "Aadhaar indio sintético", candidato
+    raise RuntimeError("No se pudo calcular el dígito de control Verhoeff.")
+
+
+def _generar_cpf_brasileno(rng):
+    digitos = [rng.randrange(10) for _ in range(9)]
+    while len(set(digitos)) == 1:
+        digitos = [rng.randrange(10) for _ in range(9)]
+
+    for cantidad in (9, 10):
+        suma = sum(
+            digito * peso
+            for digito, peso in zip(digitos, range(cantidad + 1, 1, -1))
+        )
+        resto = suma % 11
+        digitos.append(0 if resto < 2 else 11 - resto)
+
+    valor = "".join(map(str, digitos))
+    return "CPF brasileño sintético", f"{valor[:3]}.{valor[3:6]}.{valor[6:9]}-{valor[9:]}"
+
+
+def _generar_rut_chileno(rng):
+    numero = rng.randrange(1_000_000, 100_000_000)
+    suma = sum(
+        int(digito) * peso
+        for digito, peso in zip(str(numero)[::-1], (2, 3, 4, 5, 6, 7) * 2)
+    )
+    verificador = 11 - suma % 11
+    letra = "0" if verificador == 11 else "K" if verificador == 10 else str(verificador)
+    return "RUT chileno sintético", f"{numero}-{letra}"
+
+
+def _generar_nif_portugues(rng):
+    primeros = [rng.randrange(10) for _ in range(8)]
+    suma = sum(digito * peso for digito, peso in zip(primeros, range(9, 1, -1)))
+    verificador = (11 - suma % 11) % 11
+    digitos = "".join(map(str, (*primeros, verificador if verificador < 10 else 0)))
+    return "NIF portugués sintético", digitos
+
+
+def _generar_bsn_neerlandes(rng):
+    while True:
+        primeros = [rng.randrange(10) for _ in range(8)]
+        if primeros[0] == 0:
+            continue
+        suma = sum(digito * peso for digito, peso in zip(primeros, range(9, 1, -1)))
+        verificador = (-suma) % 11
+        if verificador < 10:
+            digitos = "".join(map(str, (*primeros, verificador)))
+            return "BSN neerlandés sintético", digitos
+
+
+def _generar_sin_canadiense(rng):
+    primeros = [rng.randrange(10) for _ in range(8)]
+    suma = 0
+    for indice, digito in enumerate(primeros):
+        valor = digito * 2 if indice % 2 == 1 else digito
+        suma += valor - 9 if valor > 9 else valor
+    verificador = (-suma) % 10
+    digitos = "".join(map(str, (*primeros, verificador)))
+    return "SIN canadiense sintético", digitos
+
+
+def _generar_my_number_japones(rng):
+    primeros = [rng.randrange(10) for _ in range(11)]
+    suma = sum(
+        digito * peso
+        for digito, peso in zip(reversed(primeros), (2, 3, 4, 5, 6, 7) * 2)
+    )
+    resto = suma % 11
+    verificador = 0 if resto < 2 else 11 - resto
+    digitos = "".join(map(str, (*primeros, verificador)))
+    return "My Number japonés sintético", digitos
+
+
+def _generar_tckn_turco(rng):
+    digitos = [rng.randrange(1, 10), *(rng.randrange(10) for _ in range(8))]
+    decimo = (sum(digitos[::2]) * 7 - sum(digitos[1::2])) % 10
+    digitos.append(decimo)
+    digitos.append(sum(digitos) % 10)
+    return "TCKN turco sintético", "".join(map(str, digitos))
+
+
+def _generar_identificador_sintetico(rng, tipo):
+    hexadecimal = f"{rng.getrandbits(24):06X}"
+    valor = int(hexadecimal, 16)
+    orden_letras = list(string.ascii_uppercase)
+    rng.shuffle(orden_letras)
+    letra_1 = orden_letras[valor % 26]
+    letra_2 = orden_letras[(valor // 26 + valor % 26) % 26]
+    return tipo, f"{hexadecimal}{letra_1}{letra_2}"
+
+
+def _generar_documento_sintetico(rng, pais, tipo):
+    """Genera un marcador de prueba que no sigue el formato oficial del país."""
+    return tipo, f"SIM-{pais}-{rng.getrandbits(32):08X}"
+
+
+def generar_documento(pais, semilla=None):
+    """Genera un identificador sintético; nunca representa una identidad real."""
+    pais = pais.upper()
+    if pais == "UK":
+        pais = "GB"
+    rng = random.Random(semilla)
+    generadores = {
+        "ES": _generar_dni_espanol,
+        "BR": _generar_cpf_brasileno,
+        "CL": _generar_rut_chileno,
+        "PT": _generar_nif_portugues,
+        "NL": _generar_bsn_neerlandes,
+        "CA": _generar_sin_canadiense,
+        "IN": _generar_aadhaar_indio,
+        "JP": _generar_my_number_japones,
+        "TR": _generar_tckn_turco,
+    }
+
+    if pais in {"ATL", "TER"}:
+        return _generar_identificador_sintetico(
+            rng, "Documento ficticio (hexadecimal)"
+        )
+
+    generar = generadores.get(pais)
+    if generar:
+        return generar(rng)
+    tipo_documento = _TIPO_DOCUMENTO_POR_PAIS.get(pais)
+    if tipo_documento:
+        return _generar_documento_sintetico(rng, pais, tipo_documento)
+    return _generar_identificador_sintetico(
+        rng, "Identificador sintético (formato no oficial)"
+    )
+
+
 # Los códigos regionales son el catálogo central para validar y localizar países.
 PAISES_POR_REGION = {'Africa': set('AO BF BI BJ BW CD CF CG CI CM CV DJ DZ EG EH ER ET GA GH GM GN GQ GW KE KM LR LS LY MA MG ML MR MU MW MZ NA NE NG RW SC SD SL SN SO SS ST SZ TD TG TN TZ UG ZA ZM ZW'.split()), 'Asia': set('AE AF AM AZ BD BH BN CN GE ID IL IN IQ IR JO JP KG KH KP KR KW KZ LA LB LK MM MN MV MY NP OM PH PK PS QA SA SG SY TH TJ TL TM TR TW UZ VN YE'.split()), 'Europe': set('AD AL AT AX BA BE BG BY CH CY CZ DE DK EE ES FI FO FR GB GG GI GR HR HU IE IM IS IT JE LI LT LU LV MC MD ME MK MT NL NO PL PT RO RS RU SE SI SJ SK SM UA VA'.split()), 'North America': set('BM BQ CA GL PM US'.split()), 'South America': set('AG AI AN AR AW BB BL BO BR BS BZ CL CO CR CU CW DM DO EC FK GD GF GP GT GY HN HT JM KN KY LC MF MQ MS MX NI PA PE PR PY SR SV SX TC TT UY VC VE VG VI'.split()), 'Oceania': set('AS AU CK FJ FM GU KI MH MP NC NF NR NU NZ PF PG PW SB TK TO TV VU WF WS'.split()), 'Fictional': {'ATL', 'TER'}}
 TODOS_LOS_PAISES = set().union(*PAISES_POR_REGION.values())
@@ -117,6 +334,17 @@ for region, nombres_por_genero in NOMBRES_EXTRA_POR_REGION.items():
 for genero_nombre, nombres_especiales in NOMBRES_ESPECIALES_POR_GENERO.items():
     BANCO_NOMBRES_POR_REGION['Fictional'][genero_nombre] = tuple(BANCO_NOMBRES_POR_REGION['Fictional'][genero_nombre]) + tuple(nombres_especiales.split())
 
+NOMBRES_PAREJAS_DAI_DAI = (
+    'Hakari', 'Karane', 'Shizuka', 'Nano', 'Kusuri', 'Hahari', 'Kurumi',
+    'Mei', 'Iku', 'Mimimi', 'Meme', 'Chiyo', 'Nadeshiko', 'Yamame',
+    'Momiji', 'Yaku', 'Kishika',
+)
+PODER_DAI_DAI_DAISUKI = 'Dai dai dai daisuki'
+BANCO_NOMBRES_POR_REGION['Asia']['F'] = tuple(dict.fromkeys((
+    *BANCO_NOMBRES_POR_REGION['Asia']['F'],
+    *NOMBRES_PAREJAS_DAI_DAI,
+)))
+
 @lru_cache(maxsize=1024)
 def clave_normalizada_nombre(nombre):
     """Normaliza un nombre para detectar duplicados ignorando acentos y mayúsculas."""
@@ -137,6 +365,7 @@ APODOS_PERSONALIZADOS = {
     (('antonio',), 'recio'): ('Soy un mayorista',),
     (('cid',), 'matamoros'): ('El CID',),
     (('quijote',), 'de la mancha'): ('Molino',),
+    (('victoria'), 'suarez'):('La Puta'),
     (('sinosuke',), 'nohara'): ('Trompa...',),
     (('donald',), 'trump'): ('golfo de america',),
     (('jesus',), 'vazquez'): ('Chus',),
@@ -243,20 +472,65 @@ def determinar_signo_zodiacal(fecha_nacimiento):
             return signo
     return 'Capricornio'
 
-def determinar_localidad_nacimiento(pais):
-    """Escoge una localidad de la muestra correspondiente al país."""
+PROBABILIDAD_EDEN = 2 / 666 / 12345678910
+PROBABILIDAD_HEREDAR_EDEN = 0.88
+PROBABILIDAD_LOCALIDAD_OTRO_PROGENITOR = 0.10
+
+
+def _determinar_localidad_aleatoria(pais, tirada=None, desplazamiento=0.0):
+    """Escoge una localidad normal y conserva las probabilidades especiales previas."""
     probabilidad_atlantis = 1e-14
     probabilidad_espacio = 1e-07
-    tirada_lugar_especial = random.random()
-    if tirada_lugar_especial < probabilidad_atlantis:
+    tirada_lugar_especial = random.random() if tirada is None else tirada
+    if tirada_lugar_especial < desplazamiento + probabilidad_atlantis:
         return 'Atlantis'
-    if tirada_lugar_especial < probabilidad_atlantis + probabilidad_espacio:
+    if tirada_lugar_especial < (
+        desplazamiento + probabilidad_atlantis + probabilidad_espacio
+    ):
         return 'Espacio'
     localidades = LOCALIDADES_POR_PAIS.get(pais, [])
     capital = CAPITALES_POR_PAIS.get(pais)
     if capital is None:
         raise ValueError(f'No hay localidades ni capital catalogadas para el país {pais}.')
     return random.choice(localidades or [capital])
+
+
+def determinar_localidad_nacimiento(
+    pais, *, generacion=0, localidad_padre=None, localidad_madre=None,
+    es_primer_personaje=False
+):
+    """Determina la localidad y aplica la herencia limitada de EDEN."""
+    if generacion == 1 and 'EDEN' in {
+        localidad_padre, localidad_madre,
+    }:
+        tirada_herencia = random.random()
+        if tirada_herencia < PROBABILIDAD_HEREDAR_EDEN:
+            return 'EDEN'
+        if (
+            tirada_herencia
+            < PROBABILIDAD_HEREDAR_EDEN
+            + PROBABILIDAD_LOCALIDAD_OTRO_PROGENITOR
+        ):
+            localidad_otro_progenitor = (
+                localidad_madre
+                if localidad_padre == 'EDEN'
+                else localidad_padre
+            )
+            if localidad_otro_progenitor is not None:
+                return localidad_otro_progenitor
+        return _determinar_localidad_aleatoria(pais)
+
+    tirada = random.random()
+    if (
+        es_primer_personaje
+        and generacion == 0
+        and tirada < PROBABILIDAD_EDEN
+    ):
+        return 'EDEN'
+    desplazamiento = PROBABILIDAD_EDEN if es_primer_personaje else 0.0
+    return _determinar_localidad_aleatoria(
+        pais, tirada=tirada, desplazamiento=desplazamiento
+    )
 
 def formatear_pais(pais):
     """Devuelve el código y el nombre del país para mostrarlo en informes."""
@@ -280,7 +554,10 @@ def determinar_tid():
 def pedir_pais(nombre_progenitor):
     """Solicita un código reconocido y repite la pregunta si la entrada no es válida."""
     while True:
+        # Lee el país de origen; UK se normaliza al código ISO GB.
         pais = input(f'Introduce el código del país de {nombre_progenitor} (por ejemplo, ES; ZW; FR; ATL; TER; JP...): ').strip().upper()
+        if pais == 'UK':
+            pais = 'GB'
         if pais in TODOS_LOS_PAISES:
             return pais
         print('Código de país inválido o no reconocido. Usa un código ISO, como ES (España), JP (Japón), ZW (Zimbabue)... ')
@@ -304,6 +581,16 @@ def pedir_nombre_padre():
         if nombre:
             return nombre
         print('El nombre no puede estar vacío.')
+
+
+def pedir_nombre_madre():
+    """Pide el nombre de pila de la madre para incluirlo en su ficha."""
+    while True:
+        nombre = input('Introduce el nombre de pila de la madre: ').strip()
+        if nombre:
+            return nombre
+        print('El nombre no puede estar vacío.')
+
 
 def generar_nombre_hijo(genero, pais_padre, pais_madre, nombre_padre, apellido_padre, apellido_madre):
     """Genera nombre(s) regionales y los combina con ambos apellidos parentales."""
@@ -780,6 +1067,10 @@ def obtener_ancestria_paises(persona):
         clave = id(ancestro)
         if clave in cache:
             return cache[clave]
+        cacheado = getattr(ancestro, '_cache_ancestria_paises', None)
+        if cacheado is not None:
+            cache[clave] = cacheado
+            return cacheado
         padre = getattr(ancestro, 'padre', None)
         madre = getattr(ancestro, 'madre', None)
         if padre is None and madre is None:
@@ -797,24 +1088,25 @@ def obtener_ancestria_paises(persona):
                     for pais, peso in origenes.items():
                         resultado[pais] = resultado.get(pais, 0.0) + peso / 2
         cache[clave] = resultado
+        if hasattr(ancestro, '_cache_ancestria_paises'):
+            ancestro._cache_ancestria_paises = resultado
         return resultado
 
-    return calcular(persona)
+    return dict(calcular(persona))
 
 
 def _prevalencia_rasgo(nombre, pais, ancestria_paises=None):
     rasgo = RASGOS_BIOLOGICOS[nombre]
     prevalencias_regionales = rasgo.get('prevalencia_regional')
     if prevalencias_regionales and ancestria_paises:
-        tasas = [
-            (peso, prevalencias_regionales.get(
-                REGION_POR_PAIS.get(origen), rasgo['prevalencia']
-            ))
-            for origen, peso in ancestria_paises.items()
-        ]
-        peso_total = sum(peso for peso, _ in tasas)
+        peso_total = sum(peso for peso in ancestria_paises.values())
         if peso_total:
-            return sum(peso * tasa for peso, tasa in tasas) / peso_total
+            return sum(
+                peso * prevalencias_regionales.get(
+                    REGION_POR_PAIS.get(origen), rasgo['prevalencia']
+                )
+                for origen, peso in ancestria_paises.items()
+            ) / peso_total
     region = REGION_POR_PAIS.get(pais)
     return prevalencias_regionales.get(
         region, rasgo['prevalencia']
@@ -925,6 +1217,12 @@ def pedigree_espanol_completo(persona):
         clave = id(ancestro)
         if clave in visitados:
             return visitados[clave]
+        cacheado = getattr(
+            ancestro, '_cache_pedigree_espanol_completo', None
+        )
+        if cacheado is not None:
+            visitados[clave] = cacheado
+            return cacheado
         padre = getattr(ancestro, 'padre', None)
         madre = getattr(ancestro, 'madre', None)
         if padre is None and madre is None:
@@ -935,6 +1233,8 @@ def pedigree_espanol_completo(persona):
                 and comprobar(padre) and comprobar(madre)
             )
         visitados[clave] = resultado
+        if hasattr(ancestro, '_cache_pedigree_espanol_completo'):
+            ancestro._cache_pedigree_espanol_completo = resultado
         return resultado
 
     return comprobar(persona)
@@ -1357,6 +1657,7 @@ def pedir_datos_progenitor(nombre_progenitor, genero_progenitor):
     ]
     opciones_entidad = {'0': None, '1': 'Anticristo', '2': 'DIOS'}
     while True:
+        # Permite marcar al progenitor como entidad especial o dejarlo normal.
         entidad_input = input(
             f'¿{nombre_progenitor} es una entidad especial? '
             '(0 = No, 1 = Anticristo, 2 = DIOS): '
@@ -1414,7 +1715,9 @@ def heredar_genoma(padre, madre, genero):
             alelo_a, alelo_b = genes_padre[0], genes_madre[1]
         else:
             alelo_a, alelo_b = genes_madre[0], genes_padre[1]
-        genes_hijo = ''.join(sorted((alelo_a, alelo_b), key=str.lower))
+        if alelo_a.lower() > alelo_b.lower():
+            alelo_a, alelo_b = alelo_b, alelo_a
+        genes_hijo = alelo_a + alelo_b
         genoma[cromosoma] = genes_hijo
         origenes[cromosoma] = 'Padre y Madre'
     # El cromosoma 23 sigue la regla de sexo definida por este simulador.
@@ -1541,11 +1844,25 @@ def simular_hijo_interactivo():
     signo_zodiacal = determinar_signo_zodiacal(fecha_nacimiento)
     pais_padre = pedir_pais('padre')
     pais_madre = pedir_pais('madre')
+    while True:
+        # La generación determina qué reglas de localidad pueden aplicarse.
+        generacion_input = input(
+            'Generación del bebé (1 = primera generación; golden baby desde la 4): '
+        ).strip()
+        if generacion_input.isdigit() and int(generacion_input) >= 1:
+            break
+        print('Entrada inválida. Introduce un número entero mayor o igual a 1.')
+    generacion_bebe = int(generacion_input)
     nombre_padre = pedir_nombre_padre()
+    nombre_madre = pedir_nombre_madre()
     apellido_padre = pedir_apellido('padre')
     apellido_madre = pedir_apellido('madre')
     pais_hijo = determinar_pais_hijo(pais_padre, pais_madre)
-    localidad_nacimiento = determinar_localidad_nacimiento(pais_hijo)
+    localidad_nacimiento = determinar_localidad_nacimiento(
+        pais_hijo,
+        generacion=generacion_bebe - 1,
+        es_primer_personaje=generacion_bebe == 1,
+    )
     nace_en_atlantis = localidad_nacimiento == 'Atlantis'
     nacionalidad_hijo = 'ATL' if nace_en_atlantis else 'TER' if localidad_nacimiento == 'Espacio' else pais_hijo
     # Los datos parentales alimentan la herencia sanguínea, física y genética.
@@ -1603,7 +1920,6 @@ def simular_hijo_interactivo():
     padre[23] = {'genes': 'AB' if genero_hijo == 'M' else 'ab', 'poder': 1 if genero_hijo == 'M' else 0}
     madre[23] = {'genes': 'AB' if genero_hijo == 'F' else 'ab', 'poder': 0 if genero_hijo == 'M' else 1}
     madre_tiene_poder_global = any((madre[i]['poder'] == 1 for i in range(1, 23)))
-    # Calcula el genoma y deriva los rasgos físicos de ambos progenitores.
     genoma_hijo, origen_genoma = heredar_genoma(padre, madre, genero_hijo)
     pelo_hijo, piel_hijo, ojos_hijo = determinar_rasgos_hijo(padre_base, madre_base)
     if numero_hijos > 1 and random.randint(1, 100) <= 80:
@@ -1622,7 +1938,6 @@ def simular_hijo_interactivo():
     if tiene_piel_al_reves:
         piel_hijo = 'Al revés'
     detalles_fenotipo = generar_detalles_fenotipo(padre_base, madre_base)
-    # Evalúa poderes por cromosoma y mantiene los activos sin duplicados.
     poderes_naturales = []
     poderes_activos = set()
     cromosomas_mutados_positivos = set()
@@ -1658,7 +1973,6 @@ def simular_hijo_interactivo():
         rasgos_especiales = ['Arcángel']
     elif rol_nacimiento == 'Rey Divino Infernal':
         rasgos_especiales = ['Rey Divino Infernal']
-    # Añade mutaciones y eventos especiales a las colecciones del informe final.
     mutaciones, poderes_mutantes = evaluar_mutaciones(
         genero_hijo, tiene_sindrome_padres
     )
@@ -1684,6 +1998,7 @@ def simular_hijo_interactivo():
     mutaciones.extend(rasgos_biologicos)
     poderes_mutantes.extend(poderes_biologicos)
     while True:
+        # Confirma si el árbol conocido de ambos progenitores es español.
         respuesta_pedigri = input(
             '¿Todo el árbol genealógico conocido de ambos progenitores es español? '
             '(0 = No/No se sabe, 1 = Sí): '
@@ -1691,14 +2006,6 @@ def simular_hijo_interactivo():
         if respuesta_pedigri in {'0', '1'}:
             break
         print('Entrada inválida. Introduce 0 o 1.')
-    while True:
-        generacion_input = input(
-            'Generación del bebé (1 = fundadores; golden baby desde la 4): '
-        ).strip()
-        if generacion_input.isdigit() and int(generacion_input) >= 1:
-            break
-        print('Entrada inválida. Introduce un número entero mayor o igual a 1.')
-    generacion_bebe = int(generacion_input)
     tiene_pedigri_espanol = (
         respuesta_pedigri == '1' and generacion_bebe >= 4
     )
@@ -1809,13 +2116,14 @@ def simular_hijo_interactivo():
     texto_guardar.append(f'Signo zodiacal: {signo_zodiacal}')
     lugar_nacimiento = (
         localidad_nacimiento
-        if localidad_nacimiento in {'Atlantis', 'Espacio'}
+        if localidad_nacimiento in {'Atlantis', 'Espacio', 'EDEN'}
         else f'{localidad_nacimiento}, {formatear_pais(pais_hijo)}'
     )
     texto_guardar.append(f'Lugar de nacimiento: {lugar_nacimiento}')
     texto_guardar.append(f'País del padre: {formatear_pais(pais_padre)}')
     texto_guardar.append(f'País de la madre: {formatear_pais(pais_madre)}')
     texto_guardar.append(f'Nacionalidad del hijo/a: {formatear_pais(nacionalidad_hijo)}')
+    texto_guardar.append(f'Región de nacimiento: {obtener_region(pais_hijo)}')
     texto_guardar.append(f'Documento: {tipo_documento} | Número: {numero_documento}')
     texto_guardar.append(f"Origen del nombre: {formatear_pais(pais_origen_nombre)} ({('segundo nombre incluido' if tiene_segundo_nombre else 'sin segundo nombre')})")
     texto_guardar.append(f'Grupo sanguíneo y Rh: {grupo_sanguineo_hijo} ({rh_hijo})')
@@ -1881,6 +2189,7 @@ def simular_hijo_interactivo():
         texto_guardar.append(f"  Cr {i:02d}: Genes=[{padre[i]['genes']}] Poder=[{padre[i]['poder']}]")
     texto_guardar.append('\n[DATOS DE LA MADRE]')
     texto_guardar.append(f"  Rasgos: Pelo={madre_base['fenotipo']['pelo']}, Piel={madre_base['fenotipo']['piel']}, Ojos={madre_base['fenotipo']['ojos']}")
+    texto_guardar.append(f'  Nombre: {nombre_madre}')
     texto_guardar.append(f'  Apellido: {apellido_madre}')
     texto_guardar.append(f"  Síndromes de la Madre: {(', '.join(madre_base['sindromes']) if madre_base['sindromes'] else 'Ninguna')}")
     if madre_base['entidad_especial']:
@@ -1938,21 +2247,112 @@ def simular_hijo_interactivo():
     if tipo_cancer:
         texto_guardar.append('tienes cáncer Andy...')
     texto_guardar.append('')
+    texto_guardar.extend(MENSAJE_CIERRE_FICHA)
     informe = '\n'.join(texto_guardar)
     print(informe)
     return informe
+
+
+def exportar_informe_excel(informe):
+    """Distribuye los campos de la ficha en hojas temáticas filtrables."""
+    hojas = {
+        'Identificación': [],
+        'Cuerpo': [],
+        'Poderes': [],
+        'Cromosomas': [],
+        'Deficiencias': [],
+        'Familia': [],
+        'Otros': [],
+    }
+    seccion = 'Ficha'
+    encabezado_familiar = None
+
+    for linea in informe.splitlines():
+        texto = linea.strip()
+        if not texto or set(texto) <= {'=', '-', '_'}:
+            continue
+        if texto.startswith('[') and texto.endswith(']'):
+            seccion = texto[1:-1].strip()
+            encabezado_familiar = (
+                'Padre' if seccion == 'DATOS DEL PADRE'
+                else 'Madre' if seccion == 'DATOS DE LA MADRE'
+                else None
+            )
+            continue
+
+        campo, separador, valor = texto.partition(':')
+        if not separador:
+            campo, valor = 'Detalle', texto
+        campo = campo.strip()
+        valor = valor.strip()
+        campo_normalizado = campo.casefold()
+        seccion_normalizada = seccion.casefold()
+
+        if encabezado_familiar:
+            categoria = 'Familia'
+            campo = f'{encabezado_familiar} - {campo}'
+        elif 'genoma final' in seccion_normalizada:
+            categoria = 'Cromosomas'
+        elif 'poderes y afinidades' in seccion_normalizada:
+            categoria = 'Poderes'
+        elif 'personalidades alternativas' in seccion_normalizada:
+            categoria = 'Poderes'
+        elif 'mutaciones y síndromes' in seccion_normalizada:
+            categoria = (
+                'Poderes'
+                if 'poder' in campo_normalizado or 'poder' in valor.casefold()
+                else 'Deficiencias'
+            )
+        elif any(
+            termino in campo_normalizado
+            for termino in ('cromosoma', 'genoma', 'genotipo', 'alelo')
+        ) or campo_normalizado.startswith('cr '):
+            categoria = 'Cromosomas'
+        elif any(
+            termino in campo_normalizado
+            for termino in ('poder', 'afinidad', 'omnisciencia')
+        ):
+            categoria = 'Poderes'
+        elif any(
+            termino in campo_normalizado
+            for termino in (
+                'síndrome', 'mutación', 'condición', 'salud',
+                'deficiencia', 'adicción', 'discapacidad',
+            )
+        ):
+            categoria = 'Deficiencias'
+        elif any(
+            termino in campo_normalizado
+            for termino in (
+                'piel', 'ojos', 'pelo', 'pecas', 'lunares',
+                'marca de nacimiento', 'rasgos físicos', 'dedos',
+                'vista', 'heterocromía', 'textura', 'sanguíneo',
+            )
+        ):
+            categoria = 'Cuerpo'
+        elif any(
+            termino in campo_normalizado
+            for termino in ('padre', 'madre', 'pareja', 'hijo', 'familia')
+        ):
+            categoria = 'Familia'
+        else:
+            categoria = 'Identificación'
+
+        hojas[categoria].append((seccion, campo, valor))
+
+    libro = Workbook()
+    for indice, (nombre, filas) in enumerate(hojas.items()):
+        agregar_hoja_tabla(
+            libro,
+            nombre,
+            ('Sección', 'Campo', 'Valor'),
+            filas,
+            f'Datos_{indice + 1}',
+        )
+    return guardar_libro_unico(libro, 'EdenInfinity')
+
+
 if __name__ == '__main__':
     informe_generado = simular_hijo_interactivo()
-    ruta_home = os.path.expanduser('~')
-    ruta_escritorio = os.path.join(ruta_home, 'Desktop', 'personajes_genetica.txt')
-    try:
-        os.makedirs(os.path.dirname(ruta_escritorio), exist_ok=True)
-        with open(ruta_escritorio, 'a', encoding='utf-8') as f:
-            f.write(informe_generado + '\n')
-        print(f'\n-Jugando con la genetica, eh?-')
-        print(f' ¡1 de casi infinitas de combinaciones posibles! \n')
-        print(f'El archivo se ha actualizado correctamente en tu Escritorio.')
-        print(f"Ruta: '{ruta_escritorio}'")
-        print(f'-Sabes que eres un monstruo? Dr. A. Beanies?-\n')
-    except OSError as e:
-        print(f'\n Error al guardar el archivo: {e}\n')
+    ruta_excel = exportar_informe_excel(informe_generado)
+    print(f'\nLa ficha se guardó en un libro Excel nuevo: {ruta_excel}')
